@@ -1,0 +1,47 @@
+# Local development on top of docker-compose.yml: builds the image from this
+# folder, adds sample data and catches every email in Mailpit.
+#
+#     docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+#
+# API http://localhost:8090/api/v1/docs/   Emails http://localhost:8025
+
+name: courses-platform-local
+
+x-local: &local
+  image: courses_platform_api:local
+  build:
+    context: .
+    target: production
+
+x-environment: &environment
+  DJANGO_DEBUG: "true"
+  SEED_DEMO: "true"
+  ADMIN_EMAIL: admin@example.com
+  ADMIN_PASSWORD: Demo-Pass-2026
+  EMAIL_HOST: mailpit
+  EMAIL_PORT: "1025"
+  EMAIL_USE_TLS: "false"
+  EMAIL_HOST_USER: ""
+  EMAIL_HOST_PASSWORD: ""
+  # Generous limits, so local testing is not blocked.
+  THROTTLE_ANON: 5000/hour
+  THROTTLE_USER: 20000/hour
+  THROTTLE_REGISTER: 500/hour
+  THROTTLE_OTP_REQUEST: 500/hour
+  THROTTLE_OTP_CHECK: 500/hour
+  LOGIN_FAILURES_PER_IP: "1000"
+
+services:
+  init:
+    <<: *local
+  api:
+    <<: *local
+    environment: *environment
+  worker:
+    <<: *local
+    environment: *environment
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025"

@@ -1,0 +1,173 @@
+# Courses Platform: API, worker, PostgreSQL and Redis.
+#
+# This file is all a server needs:
+#     docker compose up -d
+#
+# On the first start it creates the secrets, the database, the tables and the
+# first admin account by itself. Settings can be edited here or put in a .env
+# file next to this one. Read the generated admin password with:
+#     docker compose exec api cat /run/courses/admin_password
+#
+# HTTPS: point a domain at the server, set API_DOMAIN, PUBLIC_API_URL and
+# TRUSTED_PROXY_COUNT=1, then run:  docker compose --profile https up -d
+
+name: courses-platform
+
+x-backend: &backend
+  image: ${BACKEND_IMAGE:-ahmedtaha7220/courses_platform_api:latest}
+  restart: unless-stopped
+  environment: &backend-environment
+    # --- Addresses ---
+    # Where the website runs. Used for CORS and for links inside emails.
+    FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+    # Comma-separated, if more than one website address may call the API.
+    CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+    # Public address of this API, e.g. https://api.example.com
+    PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+    DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-}
+    TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-0}
+    # --- First admin account ---
+    ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    # --- Email (required for sign up codes, invitations and messages) ---
+    EMAIL_HOST: ${EMAIL_HOST:-}
+    EMAIL_PORT: ${EMAIL_PORT:-587}
+    EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
+    EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
+    EMAIL_USE_TLS: ${EMAIL_USE_TLS:-true}
+    EMAIL_USE_SSL: ${EMAIL_USE_SSL:-false}
+    DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-Courses Platform <no-reply@example.com>}
+    # --- Optional: S3-compatible storage. Without it, files stay on this server. ---
+    AWS_STORAGE_BUCKET_NAME: ${AWS_STORAGE_BUCKET_NAME:-}
+    AWS_S3_ENDPOINT_URL: ${AWS_S3_ENDPOINT_URL:-}
+    AWS_S3_REGION_NAME: ${AWS_S3_REGION_NAME:-}
+    AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+    AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    # --- Other ---
+    DJANGO_ADMIN_URL: ${DJANGO_ADMIN_URL:-platform-console}
+    REFRESH_COOKIE_SAMESITE: ${REFRESH_COOKIE_SAMESITE:-Lax}
+    SENTRY_DSN: ${SENTRY_DSN:-}
+    # Requests per visitor IP and per signed-in user. Raise the first one if many
+    # visitors share one IP address, for example on a campus network.
+    THROTTLE_ANON: ${THROTTLE_ANON:-200/hour}
+    THROTTLE_USER: ${THROTTLE_USER:-1000/hour}
+    # --- Internal, no need to change ---
+    REDIS_URL: redis://redis:6379/0
+    MEDIA_ROOT: /data/media
+  volumes: &backend-volumes
+    - secrets:/run/courses
+    - media:/data/media
+
+services:
+  init:
+    <<: *backend
+    command: init-secrets
+    restart: "no"
+    volumes:
+      - secrets:/run/courses
+
+  api:
+    <<: *backend
+    command: api
+    ports:
+      - "${API_PORT:-8090}:8000"
+    depends_on:
+      init: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://localhost:8000/api/v1/health/', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+      start_interval: 2s
+
+  worker:
+    <<: *backend
+    command: worker
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/app/docker/entrypoint.sh", "worker-health"]
+      interval: 60s
+      timeout: 20s
+      retries: 3
+      start_period: 60s
+      start_interval: 5s
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: courses
+      POSTGRES_USER: courses
+      POSTGRES_PASSWORD_FILE: /run/courses/db_password
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - secrets:/run/courses:ro
+    depends_on:
+      init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U courses -d courses"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # A database dump every day, kept for 7 days in the "backups" volume.
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        while true; do
+          export PGPASSWORD="$$(cat /run/courses/db_password)"
+          file="/backups/courses-$$(date +%Y-%m-%d-%H%M).dump"
+          if pg_dump -h db -U courses -Fc courses > "$$file.part"; then
+            mv "$$file.part" "$$file" && echo "Saved $$file"
+            find /backups -name '*.dump' -mtime +7 -delete
+          else
+            rm -f "$$file.part"; echo "Backup failed" >&2
+          fi
+          sleep 86400
+        done
+    volumes:
+      - backups:/backups
+      - secrets:/run/courses:ro
+    depends_on:
+      api: { condition: service_healthy }
+
+  # Only started with "--profile https". Obtains and renews certificates itself.
+  https:
+    image: caddy:2-alpine
+    profiles: [https]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${API_DOMAIN:-localhost} --to api:8000
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  postgres:
+  redis:
+  media:
+  secrets:
+  backups:
+  caddy:
